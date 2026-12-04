@@ -9,6 +9,7 @@ from datetime import datetime
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FILE_PATH = os.path.join(BASE_DIR, 'EventLog.xml')
 REPORT_PATH = os.path.join(BASE_DIR, 'bugs_report_anon.txt')
+IGNORE_RULES_PATH = os.path.join(BASE_DIR, 'ignore_rules.json')
 CONFIG_DUMP_REL = os.path.normpath(os.path.join(BASE_DIR, '..', 'config-dump'))
 TASKS_DIR = os.path.normpath(os.path.join(BASE_DIR, '..', 'tasks'))
 
@@ -318,48 +319,41 @@ def is_external_dataproc_error(lines):
     return False
 
 
-def is_user_validation_error(comment_text):
+def is_user_validation_error(comment_text, event_name='', rules=None):
+    rules = rules or {}
+    event_lower = (event_name or '').strip().lower()
+    ignored_events = [e.strip().lower() for e in rules.get('events', ['загрузка данных в пт из тмс'])]
+    if event_lower and event_lower in ignored_events:
+        return True
+
     text_lower = comment_text.lower()
-    lines = [l.strip() for l in comment_text.split('\n') if l.strip()]
+    lines = [l.strip() for l in comment_text.splitlines() if l.strip()]
 
     if not lines:
         return True
 
-    # Отсекаем отладочные ошибки консоли запросов и внешние модули Контур.Диадок / КонтурЭДО
-    if any(ext in text_lower for ext in [
-        'внешняяобработка.консользапросовуф.',
-        'внешняяобработка.контурдиадок',
-        'внешняяобработка.контурэдо.',
-    ]):
-        return True
-
-    # Отсекаем пользовательские ошибки валидации документов в Диадоке
-    if 'выполнение операции: валидация документов' in text_lower:
-        return True
-
-    # Штатный диалог безопасности платформы при открытии внешних обработок/отчетов
     if 'предупреждение безопасности' in text_lower and any(ext in text_lower for ext in ['.epf', '.erf']):
         return True
 
-    if 'исключениевызванноеизвстроенногоязыка' in text_lower:
-        return True
-    if any(k in text_lower for k in ['нарушениеправдоступа', 'недостаточно прав', 'ошибка совместного доступа к файлу']):
-        return True
-    if len(lines) <= 2 and SINGLE_LINE_USER_MSG.match(lines[0]):
-        return True
-    if 'не удалось провести "' in text_lower:
+    if rules.get('ignore_single_line_dialogs', True):
+        if len(lines) <= 2 and SINGLE_LINE_USER_MSG.match(lines[0]):
+            return True
+
+    substrings = rules.get('substrings', [])
+    if any(sub.lower() in text_lower for sub in substrings):
         return True
 
-    if re.search(r'задание на приемку\s+.*?\s+завершено,\s*изменения невозможны', text_lower):
-        return True
+    regex_patterns = rules.get('regex_patterns', [])
+    return any(re.search(pat, text_lower) for pat in regex_patterns)
 
-    user_messages = [
-        'запрет продаж', 'период документа закрыт', 'не заполнено', 'не заполнен',
-        'документ уже в бегунке', 'запрещено менять', 'слишком сложный поисковый запрос',
-        'пересекаются элементы отбора', 'необходимо установить закупочные цены',
-    ]
-    return any(msg in text_lower for msg in user_messages)
-
+def load_ignore_rules():
+    if os.path.exists(IGNORE_RULES_PATH):
+        try:
+            with open(IGNORE_RULES_PATH, 'r', encoding='utf-8-sig') as f:
+                return json.load(f)
+        except Exception:
+            return {}
+    return {}
 
 def load_known_bugs(path):
     if os.path.exists(path):
@@ -396,6 +390,7 @@ def main():
     root = ET.fromstring(clean_xml)
     anonymize = build_anonymizer(root)
     known_bugs = load_known_bugs(read_kb_path)
+    ignore_rules = load_ignore_rules()
 
     unique_errors = {}
     error_counts = Counter()
@@ -410,7 +405,8 @@ def main():
             total_events += 1
             if data.get('Level') == 'Error':
                 comment_text = data.get('Comment') or ''
-                if comment_text and not is_user_validation_error(comment_text):
+                event_name = data.get('EventPresentation') or data.get('Event') or ''
+                if comment_text and not is_user_validation_error(comment_text, event_name, ignore_rules):
                     lines = [l.strip() for l in comment_text.split('\n') if l.strip()]
                     first_line = extract_meaningful_title(lines)
                     signature = make_signature(lines)
